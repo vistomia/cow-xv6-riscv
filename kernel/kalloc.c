@@ -23,10 +23,16 @@ struct {
   struct run *freelist;
 } kmem;
 
+struct {
+  struct spinlock lock;
+  int count[PHYSTOP / PGSIZE];
+} refcount;
+
 void
 kinit()
 {
   initlock(&kmem.lock, "kmem");
+  initlock(&refcount.lock, "refcount");
   freerange(end, (void *)PHYSTOP);
 }
 
@@ -50,6 +56,19 @@ kfree(void *pa)
 
   if (((uint64)pa % PGSIZE) != 0 || (char *)pa < end || (uint64)pa >= PHYSTOP)
     panic("kfree");
+
+  acquire(&refcount.lock);
+  int count = refcount.count[(uint64)pa / PGSIZE];
+  
+  if (count > 0) {
+    count--;
+    refcount.count[(uint64)pa / PGSIZE] = count;
+  }
+  release(&refcount.lock);
+
+  // Do not free the page if there are still active references.
+  if (count > 0)
+    return;
 
   // Fill with junk to catch dangling refs.
   memset(pa, 1, PGSIZE);
@@ -76,7 +95,23 @@ kalloc(void)
     kmem.freelist = r->next;
   release(&kmem.lock);
 
-  if (r)
+  if (r) {
     memset((char *)r, 5, PGSIZE); // fill with junk
+
+    acquire(&refcount.lock);
+    refcount.count[(uint64)r / PGSIZE] = 1;
+    release(&refcount.lock);
+  }
   return (void *)r;
+}
+
+void
+kaddref(void *pa)
+{
+  if (((uint64)pa % PGSIZE) != 0 || (char *)pa < end || (uint64)pa >= PHYSTOP)
+    panic("kaddref: invalid adress");
+
+  acquire(&refcount.lock);
+  refcount.count[(uint64)pa / PGSIZE]++;
+  release(&refcount.lock);
 }
