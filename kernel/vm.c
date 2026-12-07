@@ -17,6 +17,8 @@ extern char etext[]; // kernel.ld sets this to end of kernel code.
 
 extern char trampoline[]; // trampoline.S
 
+uint64 total_cow_faults = 0;
+
 // Make a direct-map page table for the kernel.
 pagetable_t
 kvmmake(void)
@@ -290,18 +292,16 @@ uvmfree(pagetable_t pagetable, uint64 sz)
 }
 
 // Given a parent process's page table, copy
-// its memory into a child's page table.
-// Copies both the page table and the
-// physical memory.
+// its memory into a child's page table using
+// copy-on-write (sharing physical pages).
 // returns 0 on success, -1 on failure.
-// frees any allocated pages on failure.
+// frees any mapped pages on failure.
 int
 uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
 {
   pte_t *pte;
   uint64 pa, i;
   uint flags;
-  char *mem;
 
   for (i = 0; i < sz; i += PGSIZE) {
     if ((pte = walk(old, i, 0)) == 0)
@@ -310,13 +310,16 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
       continue; // physical page hasn't been allocated
     pa = PTE2PA(*pte);
     flags = PTE_FLAGS(*pte);
-    if ((mem = kalloc()) == 0)
-      goto err;
-    memmove(mem, (char *)pa, PGSIZE);
-    if (mappages(new, i, PGSIZE, (uint64)mem, flags) != 0) {
-      kfree(mem);
+    if (flags & PTE_W) {
+      flags = (flags & ~PTE_W) | PTE_COW;
+    }
+    if (mappages(new, i, PGSIZE, pa, flags) != 0) {
       goto err;
     }
+    if (*pte & PTE_W) {
+      *pte = PA2PTE(pa) | flags;
+    }
+    kaddref((void *)pa);
   }
   return 0;
 
@@ -360,6 +363,11 @@ copyout(pagetable_t pagetable, uint64 psz, uint64 dstva, char *src, uint64 len)
     }
 
     pte = walk(pagetable, va0, 0);
+    if ((*pte & PTE_COW) != 0) {
+      if (cowfault(pagetable, va0) < 0)
+        return -1;
+      pa0 = PTE2PA(*pte);
+    }
     // forbid copyout over read-only user text pages.
     if ((*pte & PTE_W) == 0)
       return -1;
@@ -488,4 +496,45 @@ ismapped(pagetable_t pagetable, uint64 va)
     return 1;
   }
   return 0;
+}
+
+// Handle a copy-on-write page fault for virtual address va.
+// Allocates a new physical page, copies data from the shared page,
+// updates the PTE with PTE_W (clearing PTE_COW), and frees the old page.
+// Returns 0 on success, -1 on failure.
+int
+cowfault(pagetable_t pagetable, uint64 va)
+{
+  pte_t *pte;
+  uint64 pa;
+  uint flags;
+  char *mem;
+
+  if (va >= MAXVA)
+    return -1;
+
+  va = PGROUNDDOWN(va);
+  pte = walk(pagetable, va, 0);
+  if (pte == 0 || (*pte & PTE_V) == 0 || (*pte & PTE_U) == 0)
+    return -1;
+  if ((*pte & PTE_COW) == 0)
+    return -1;
+
+  pa = PTE2PA(*pte);
+  if ((mem = kalloc()) == 0)
+    return -1;
+
+  memmove(mem, (char *)pa, PGSIZE);
+
+  flags = (PTE_FLAGS(*pte) & ~PTE_COW) | PTE_W;
+  *pte = PA2PTE(mem) | flags;
+
+  total_cow_faults++;
+
+  kfree((void *)pa);
+  return 0;
+}
+
+uint64 get_cowfaults(void) {
+  return total_cow_faults;
 }

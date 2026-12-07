@@ -110,3 +110,11 @@ sys_uptime(void)
   release(&tickslock);
   return xticks;
 }
+
+uint64 sys_freemem(void) {
+  return freemem();
+}
+
+uint64 sys_cowfaults(void) {
+  return get_cowfaults();
+}
